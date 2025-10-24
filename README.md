@@ -148,28 +148,4 @@ Below is a condensed list of key functions and their roles (many are lab-tasks f
 
 ---
 
-## Final Word
 
-This lab is a major checkpoint in your OS course: you will **bridge the gap between kernel threads and full user programs**.
-Take your time to understand the mechanisms, write clean code, test thoroughly, and document your assumptions.
-With the above roadmap and reference, you’ve got a solid foundation to complete the lab successfully.
-
-Good luck — you’re building something real! 🎉
-
-````
-
----
-
-**How to use this README file:**
-
-1. Copy the markdown text above into a file named `README.md` at the root of your repository.  
-2. Edit any parts that differ in your version: e.g., lab number, course name, additional modifications you made.  
-3. Add more details as you implement parts of the lab (e.g., linking to system call tests you created).  
-4. Commit and push:  
-   ```bash
-   git add README.md
-   git commit -m "Add detailed README"
-   git push
-````
-
-If you like, I can also auto-generate a more detailed **function-by-function list** for *every single C file* in your `src/userprog/` and `src/filesys/` directory, reflecting your repo’s current state. Do you want me to do that?
