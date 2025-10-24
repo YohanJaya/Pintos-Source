@@ -70,11 +70,8 @@ static void locate_block_devices (void);
 static void locate_block_device (enum block_type, const char *name);
 #endif
 
-int pintos_init (void) NO_RETURN;
-
 /* Pintos main entry point. */
-int
-pintos_init (void)
+int pintos_init (void)
 {
   char **argv;
 
@@ -95,9 +92,9 @@ pintos_init (void)
           init_ram_pages * PGSIZE / 1024);
 
   /* Initialize memory system. */
-  palloc_init (user_page_limit);
-  malloc_init ();
-  paging_init ();
+  palloc_init (user_page_limit); //initialize the physical page allocator
+  malloc_init (); //initializes the dynamic memory allocator
+  paging_init (); //sets up the initial page directory with kernel mappings.
 
   /* Segmentation. */
 #ifdef USERPROG
@@ -106,13 +103,13 @@ pintos_init (void)
 #endif
 
   /* Initialize interrupt handlers. */
-  intr_init ();
-  timer_init ();
-  kbd_init ();
-  input_init ();
+  intr_init (); //interrupt system
+  timer_init (); //imer interrupt
+  kbd_init (); //keyboard interrupt
+  input_init (); //input handling
 #ifdef USERPROG
-  exception_init ();
-  syscall_init ();
+  exception_init (); //xception
+  syscall_init (); //yscall handling for user programs.
 #endif
 
   /* Start thread scheduler and enable interrupts. */
@@ -122,19 +119,85 @@ pintos_init (void)
 
 #ifdef FILESYS
   /* Initialize file system. */
-  ide_init ();
-  locate_block_devices ();
-  filesys_init (format_filesys);
+  ide_init (); //IDE disk driver
+  locate_block_devices (); //determines the block devices for various roles
+  filesys_init (format_filesys); //nitializes the file system, possibly formatting
 #endif
 
   printf ("Boot complete.\n");
-  
+
   if (*argv != NULL) {
     /* Run actions specified on kernel command line. */
     run_actions (argv);
   } else {
-    // TODO: no command line passed to kernel. Run interactively 
+    // TODO: no command line passed to kernel. Run interactively
+    char buffer[128];
+    int buffer_position;
+
+    while(true){
+        printf("CSE_280283A> ");
+        buffer_position = 0;   // Reset position for each command
+
+        while (true) {
+            char input = input_getc();  //src/devices/input.h
+            putchar(input);
+
+            if (input == '\n' || input == '\r') {
+                buffer[buffer_position] = '\0';
+                printf("\n");
+                break;
+            } 
+            else if (input == '\b' && buffer_position > 0) {
+                buffer_position--;
+                printf("\b \b");
+
+                continue;
+            } 
+            else if (buffer_position < sizeof(buffer) - 1) {
+                buffer[buffer_position++] = input;
+            }
+        }
+
+        if (strcmp(buffer, "whoami") == 0) {      //src/lib/string.h
+            printf("Yohan Jayasinghe\n");         //src/lib/string.h
+        } 
+        else if (strcmp(buffer, "shutdown") == 0) {
+            printf("Shutting down...\n");
+            shutdown_power_off();                  //devices/shutdown.h
+        } 
+        else if (strcmp(buffer, "time") == 0) {
+            printf("Time: %d\n", rtc_get_time());  //src/devices/rtc.h
+        } 
+        else if (strcmp(buffer, "ram") == 0) {
+            printf("RAM: %d MB\n", init_ram_pages * PGSIZE / 1024 / 1024);
+        } 
+        else if (strcmp(buffer, "thread") == 0) {  
+            thread_print_stats();                  //src/threads/thread.h
+        }  
+        else if (strcmp(buffer, "priority") == 0) {
+            printf("Thread Priority: %d\n", thread_get_priority());   //src/threads/thread.h
+        } 
+        else if (strcmp(buffer, "help") == 0) {
+            printf("Available commands:\n");
+            printf("whoami - Display the user name.\n");
+            printf("shutdown - Shutdown the system.\n");
+            printf("time - Display the current time.\n");
+            printf("ram - Display the amount of RAM.\n");
+            printf("thread - Display current thread information.\n");
+            printf("priority - Display current thread priority.\n");
+            printf("help - Display this help message.\n");
+            printf("exit - Exit command interface.\n");
+      } 
+      else if (strcmp(buffer, "exit") == 0) {
+          printf("Exiting command interface...\n");
+          shutdown_power_off();  /* Ensure we never return */
+      }
   }
+  
+  /* Should never reach here, but just in case */
+  shutdown_power_off();
+}
+
 
   /* Finish up. */
   shutdown ();

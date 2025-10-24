@@ -4,6 +4,7 @@
 #include <debug.h>
 #include <list.h>
 #include <stdint.h>
+#include "userprog/syscall.h"
 
 /* States in a thread's life cycle. */
 enum thread_status
@@ -100,6 +101,16 @@ struct thread
 
     /* Owned by thread.c. */
     unsigned magic;                     /* Detects stack overflow. */
+
+		// for sys calls
+    struct list file_name_list;
+    int fd;                     // file descriptor
+    struct list lock_list;
+   struct list child_process_list;     // list of child
+    tid_t parent;               // id of parent
+    struct child_process* child_process;   // point to child process
+    struct file* executable;  
+    
   };
 
 /* If false (default), use round-robin scheduler.
@@ -123,7 +134,7 @@ struct thread *thread_current (void);
 tid_t thread_tid (void);
 const char *thread_name (void);
 
-void thread_exit (void) NO_RETURN;
+void thread_exit (void);
 void thread_yield (void);
 
 /* Performs some operation on thread t, given auxiliary data AUX. */
@@ -138,4 +149,6 @@ void thread_set_nice (int);
 int thread_get_recent_cpu (void);
 int thread_get_load_avg (void);
 
+int check_thread_active (int pid);
+struct child_process* add_child (int pid);
 #endif /* threads/thread.h */
