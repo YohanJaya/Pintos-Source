@@ -463,6 +463,14 @@ init_thread (struct thread *t, const char *name, int priority)
   t->stack = (uint8_t *) t + PGSIZE;
   t->priority = priority;
   t->magic = THREAD_MAGIC;
+  
+  /* Initialize process-related fields */
+  list_init (&t->file_name_list);
+  list_init (&t->child_process_list);
+  t->fd = 2;  /* Start from 2 (0 and 1 are stdin/stdout) */
+  t->parent = running_thread () ? running_thread ()->tid : -1;
+  t->child_process = NULL;
+  t->executable = NULL;
 
   old_level = intr_disable ();
   list_push_back (&all_list, &t->allelem);
