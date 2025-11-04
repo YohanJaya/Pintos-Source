@@ -15,14 +15,14 @@
 #include "devices/input.h"
 
 static void syscall_handler (struct intr_frame *);
-static struct lock filesys_lock;  /* Lock for file system operations */
+static struct lock filesys_lock;  /* Synchronization for filesystem access */
 
-/* User memory access functions */
+/* Memory validation and access helpers */
 static int get_user (const uint8_t *uaddr);
 static bool put_user (uint8_t *udst, uint8_t byte);
-static void validate_user_pointer (const void *ptr);
-static void validate_user_buffer (const void *buffer, unsigned size);
-static void validate_user_string (const char *str);
+static void check_valid_ptr (const void *ptr);
+static void check_valid_buf (const void *buffer, unsigned size);
+static void check_valid_str (const char *str);
 
 /* System call implementations */
 static void sys_halt (void);
@@ -78,135 +78,207 @@ put_user (uint8_t *udst, uint8_t byte)
   return error_code != -1;
 }
 
-/* Validates that a user pointer is valid */
+/* Check if pointer is accessible from user space */
 static void
-validate_user_pointer (const void *ptr)
+check_valid_ptr (const void *ptr)
 {
-  if (ptr == NULL || !is_user_vaddr (ptr) || 
-      pagedir_get_page (thread_current ()->pagedir, ptr) == NULL)
-  {
+  /* Null pointer check */
+  if (ptr == NULL)
     sys_exit (-1);
-  }
+  
+  /* Verify address is below kernel boundary */
+  if (!is_user_vaddr (ptr))
+    sys_exit (-1);
+  
+  /* Ensure page is mapped in process page directory */
+  if (pagedir_get_page (thread_current ()->pagedir, ptr) == NULL)
+    sys_exit (-1);
 }
 
-/* Validates a buffer in user space */
+/* Verify buffer accessibility in user memory space */
 static void
-validate_user_buffer (const void *buffer, unsigned size)
+check_valid_buf (const void *buffer, unsigned size)
 {
-  unsigned i;
-  char *buf = (char *) buffer;
-  for (i = 0; i < size; i++)
-  {
-    validate_user_pointer ((const void *) (buf + i));
-  }
+  /* Empty buffer is valid, skip validation */
+  if (size == 0)
+    return;
+    
+  /* Check for null buffer */
+  if (buffer == NULL)
+    sys_exit (-1);
+  
+  /* Verify start address is in user space */
+  if (!is_user_vaddr (buffer))
+    sys_exit (-1);
+    
+  char *start_ptr = (char *) buffer;
+  char *end_ptr = start_ptr + size - 1;
+  
+  /* Detect address wraparound and kernel space overflow */
+  if (end_ptr < start_ptr || !is_user_vaddr (end_ptr))
+    sys_exit (-1);
+  
+  /* Validate both boundary addresses */
+  check_valid_ptr (buffer);
+  if (size > 1)
+    check_valid_ptr (end_ptr);
 }
 
-/* Validates a string in user space */
+/* Validate null-terminated string in user memory */
 static void
-validate_user_string (const char *str)
+check_valid_str (const char *str)
 {
-  validate_user_pointer ((const void *) str);
-  const char *ptr = str;
-  while (is_user_vaddr (ptr) && pagedir_get_page (thread_current ()->pagedir, ptr) != NULL)
+  /* Null string check */
+  if (str == NULL)
+    sys_exit (-1);
+  
+  /* Verify initial address is in user space */
+  if (!is_user_vaddr (str))
+    sys_exit (-1);
+    
+  const char *current_char = str;
+  
+  /* Iterate through string until null terminator */
+  while (true)
   {
-    if (*ptr == '\0')
-      return;
-    ptr++;
+    /* Validate current character's address */
+    if (!is_user_vaddr (current_char))
+      sys_exit (-1);
+    
+    /* Check if page is mapped */
+    if (pagedir_get_page (thread_current ()->pagedir, current_char) == NULL)
+      sys_exit (-1);
+    
+    /* Safe to access character now */
+    if (*current_char == '\0')
+      break;
+      
+    current_char++;
   }
-  /* If we get here, we hit invalid memory before finding null terminator */
-  sys_exit (-1);
 }
 
-/* Main system call handler */
+/* Handle system call interrupts */
 static void
 syscall_handler (struct intr_frame *f) 
 {
-  int *esp = (int *) f->esp;
+  int *stack_ptr = (int *) f->esp;
   
-  /* Validate stack pointer */
-  validate_user_pointer (esp);
+  /* Verify stack pointer validity - must be able to read full integer */
+  check_valid_ptr (stack_ptr);
+  check_valid_ptr ((char *)stack_ptr + 3);  /* Validate last byte */
   
-  int syscall_number = *esp;
+  int syscall_num = *stack_ptr;
   
-  switch (syscall_number)
+  switch (syscall_num)
   {
     case SYS_HALT:
       sys_halt ();
       break;
       
     case SYS_EXIT:
-      validate_user_pointer (esp + 1);
-      sys_exit (*(esp + 1));
+      /* Validate the status argument */
+      check_valid_ptr (stack_ptr + 1);
+      check_valid_ptr ((char *)(stack_ptr + 1) + 3);
+      sys_exit (*(stack_ptr + 1));
       break;
       
     case SYS_EXEC:
-      validate_user_pointer (esp + 1);
-      validate_user_string ((char *) *(esp + 1));
-      f->eax = sys_exec ((char *) *(esp + 1));
+      /* Validate command line pointer and string */
+      check_valid_ptr (stack_ptr + 1);
+      check_valid_ptr ((char *)(stack_ptr + 1) + 3);
+      check_valid_str ((char *) *(stack_ptr + 1));
+      f->eax = sys_exec ((char *) *(stack_ptr + 1));
       break;
       
     case SYS_WAIT:
-      validate_user_pointer (esp + 1);
-      f->eax = sys_wait (*(esp + 1));
+      /* Validate process ID argument */
+      check_valid_ptr (stack_ptr + 1);
+      check_valid_ptr ((char *)(stack_ptr + 1) + 3);
+      f->eax = sys_wait (*(stack_ptr + 1));
       break;
       
     case SYS_CREATE:
-      validate_user_pointer (esp + 1);
-      validate_user_pointer (esp + 2);
-      validate_user_string ((char *) *(esp + 1));
-      f->eax = sys_create ((char *) *(esp + 1), *(esp + 2));
+      /* Validate filename and size arguments */
+      check_valid_ptr (stack_ptr + 1);
+      check_valid_ptr ((char *)(stack_ptr + 1) + 3);
+      check_valid_ptr (stack_ptr + 2);
+      check_valid_ptr ((char *)(stack_ptr + 2) + 3);
+      check_valid_str ((char *) *(stack_ptr + 1));
+      f->eax = sys_create ((char *) *(stack_ptr + 1), *(stack_ptr + 2));
       break;
       
     case SYS_REMOVE:
-      validate_user_pointer (esp + 1);
-      validate_user_string ((char *) *(esp + 1));
-      f->eax = sys_remove ((char *) *(esp + 1));
+      /* Validate filename argument */
+      check_valid_ptr (stack_ptr + 1);
+      check_valid_ptr ((char *)(stack_ptr + 1) + 3);
+      check_valid_str ((char *) *(stack_ptr + 1));
+      f->eax = sys_remove ((char *) *(stack_ptr + 1));
       break;
       
     case SYS_OPEN:
-      validate_user_pointer (esp + 1);
-      validate_user_string ((char *) *(esp + 1));
-      f->eax = sys_open ((char *) *(esp + 1));
+      /* Validate filename argument */
+      check_valid_ptr (stack_ptr + 1);
+      check_valid_ptr ((char *)(stack_ptr + 1) + 3);
+      check_valid_str ((char *) *(stack_ptr + 1));
+      f->eax = sys_open ((char *) *(stack_ptr + 1));
       break;
       
     case SYS_FILESIZE:
-      validate_user_pointer (esp + 1);
-      f->eax = sys_filesize (*(esp + 1));
+      /* Validate file descriptor argument */
+      check_valid_ptr (stack_ptr + 1);
+      check_valid_ptr ((char *)(stack_ptr + 1) + 3);
+      f->eax = sys_filesize (*(stack_ptr + 1));
       break;
       
     case SYS_READ:
-      validate_user_pointer (esp + 1);
-      validate_user_pointer (esp + 2);
-      validate_user_pointer (esp + 3);
-      validate_user_buffer ((void *) *(esp + 2), *(esp + 3));
-      f->eax = sys_read (*(esp + 1), (void *) *(esp + 2), *(esp + 3));
+      /* Validate fd, buffer pointer, and size arguments */
+      check_valid_ptr (stack_ptr + 1);
+      check_valid_ptr ((char *)(stack_ptr + 1) + 3);
+      check_valid_ptr (stack_ptr + 2);
+      check_valid_ptr ((char *)(stack_ptr + 2) + 3);
+      check_valid_ptr (stack_ptr + 3);
+      check_valid_ptr ((char *)(stack_ptr + 3) + 3);
+      check_valid_buf ((void *) *(stack_ptr + 2), *(stack_ptr + 3));
+      f->eax = sys_read (*(stack_ptr + 1), (void *) *(stack_ptr + 2), *(stack_ptr + 3));
       break;
       
     case SYS_WRITE:
-      validate_user_pointer (esp + 1);
-      validate_user_pointer (esp + 2);
-      validate_user_pointer (esp + 3);
-      validate_user_buffer ((void *) *(esp + 2), *(esp + 3));
-      f->eax = sys_write (*(esp + 1), (void *) *(esp + 2), *(esp + 3));
+      /* Validate fd, buffer pointer, and size arguments */
+      check_valid_ptr (stack_ptr + 1);
+      check_valid_ptr ((char *)(stack_ptr + 1) + 3);
+      check_valid_ptr (stack_ptr + 2);
+      check_valid_ptr ((char *)(stack_ptr + 2) + 3);
+      check_valid_ptr (stack_ptr + 3);
+      check_valid_ptr ((char *)(stack_ptr + 3) + 3);
+      check_valid_buf ((void *) *(stack_ptr + 2), *(stack_ptr + 3));
+      f->eax = sys_write (*(stack_ptr + 1), (void *) *(stack_ptr + 2), *(stack_ptr + 3));
       break;
       
     case SYS_SEEK:
-      validate_user_pointer (esp + 1);
-      validate_user_pointer (esp + 2);
-      sys_seek (*(esp + 1), *(esp + 2));
+      /* Validate fd and position arguments */
+      check_valid_ptr (stack_ptr + 1);
+      check_valid_ptr ((char *)(stack_ptr + 1) + 3);
+      check_valid_ptr (stack_ptr + 2);
+      check_valid_ptr ((char *)(stack_ptr + 2) + 3);
+      sys_seek (*(stack_ptr + 1), *(stack_ptr + 2));
       break;
       
     case SYS_TELL:
-      validate_user_pointer (esp + 1);
-      f->eax = sys_tell (*(esp + 1));
+      /* Validate file descriptor argument */
+      check_valid_ptr (stack_ptr + 1);
+      check_valid_ptr ((char *)(stack_ptr + 1) + 3);
+      f->eax = sys_tell (*(stack_ptr + 1));
       break;
       
     case SYS_CLOSE:
-      validate_user_pointer (esp + 1);
-      sys_close (*(esp + 1));
+      /* Validate file descriptor argument */
+      check_valid_ptr (stack_ptr + 1);
+      check_valid_ptr ((char *)(stack_ptr + 1) + 3);
+      sys_close (*(stack_ptr + 1));
       break;
       
     default:
+      /* Invalid syscall number */
       sys_exit (-1);
       break;
   }
@@ -219,71 +291,73 @@ sys_halt (void)
   shutdown_power_off ();
 }
 
-/* Exit the current process */
+/* Terminate current process with given status code */
 static void
 sys_exit (int status)
 {
-  struct thread *cur = thread_current ();
+  struct thread *current_thread = thread_current ();
   
-  /* Print exit message */
-  printf ("%s: exit(%d)\n", cur->name, status);
+  /* Display exit message with process name and status */
+  printf ("%s: exit(%d)\n", current_thread->name, status);
   
-  /* Set exit status for parent */
-  if (cur->child_process != NULL)
+  /* Store status for parent to retrieve */
+  if (current_thread->child_process != NULL)
   {
-    cur->child_process->exit_status = status;
-    cur->child_process->exited = true;
+    current_thread->child_process->exit_status = status;
+    current_thread->child_process->exited = true;
   }
   
   thread_exit ();
 }
 
-/* Execute a program */
+/* Launch new process from command line */
 static pid_t
 sys_exec (const char *cmd_line)
 {
   lock_acquire (&filesys_lock);
-  pid_t pid = process_execute (cmd_line);
+  pid_t process_id = process_execute (cmd_line);
   lock_release (&filesys_lock);
-  return pid;
+  return process_id;
 }
 
-/* Wait for a child process */
+/* Wait for child process and retrieve exit status */
 static int
 sys_wait (pid_t pid)
 {
   return process_wait (pid);
 }
 
-/* Create a file */
+/* Create new file with specified initial size */
 static bool
 sys_create (const char *file, unsigned initial_size)
 {
+  /* Null filename is invalid */
   if (file == NULL)
     sys_exit (-1);
   
   lock_acquire (&filesys_lock);
-  bool success = filesys_create (file, initial_size);
+  bool creation_success = filesys_create (file, initial_size);
   lock_release (&filesys_lock);
   
-  return success;
+  return creation_success;
 }
 
-/* Remove a file */
+/* Delete file from filesystem */
 static bool
 sys_remove (const char *file)
 {
+  /* Null filename is invalid */
   if (file == NULL)
     sys_exit (-1);
   
   lock_acquire (&filesys_lock);
-  bool success = filesys_remove (file);
+  bool removal_success = filesys_remove (file);
   lock_release (&filesys_lock);
   
-  return success;
+  return removal_success;
 }
 
-/* Open a file */
+/* Open file and return file descriptor */
 static int
 sys_open (const char *file)
 {
@@ -291,157 +365,168 @@ sys_open (const char *file)
     return -1;
   
   lock_acquire (&filesys_lock);
-  struct file *f = filesys_open (file);
+  struct file *opened_file = filesys_open (file);
   lock_release (&filesys_lock);
   
-  if (f == NULL)
+  /* File not found */
+  if (opened_file == NULL)
     return -1;
   
-  struct process_file *pf = malloc (sizeof (struct process_file));
-  if (pf == NULL)
+  /* Allocate process file structure */
+  struct process_file *proc_file = malloc (sizeof (struct process_file));
+  if (proc_file == NULL)
   {
-    file_close (f);
+    file_close (opened_file);
     return -1;
   }
   
-  pf->file = f;
-  pf->fd = allocate_fd ();
+  /* Assign file and descriptor */
+  proc_file->file = opened_file;
+  proc_file->fd = allocate_fd ();
   
-  list_push_back (&thread_current ()->file_name_list, &pf->elem);
+  /* Add to process file list */
+  list_push_back (&thread_current ()->file_name_list, &proc_file->elem);
   
-  return pf->fd;
+  return proc_file->fd;
 }
 
-/* Get file size */
+/* Retrieve size of open file */
 static int
 sys_filesize (int fd)
 {
-  struct process_file *pf = get_file (fd);
-  if (pf == NULL)
+  struct process_file *proc_file = get_file (fd);
+  if (proc_file == NULL)
     return -1;
   
   lock_acquire (&filesys_lock);
-  int size = file_length (pf->file);
+  int file_len = file_length (proc_file->file);
   lock_release (&filesys_lock);
   
-  return size;
+  return file_len;
 }
 
-/* Read from a file */
+/* Read data from file or stdin into buffer */
 static int
 sys_read (int fd, void *buffer, unsigned size)
 {
-  if (fd == 0)  /* STDIN */
+  /* Handle standard input */
+  if (fd == 0)
   {
-    unsigned i;
-    uint8_t *buf = (uint8_t *) buffer;
-    for (i = 0; i < size; i++)
+    unsigned byte_idx;
+    uint8_t *read_buf = (uint8_t *) buffer;
+    for (byte_idx = 0; byte_idx < size; byte_idx++)
     {
-      buf[i] = input_getc ();
+      read_buf[byte_idx] = input_getc ();
     }
     return size;
   }
   
-  struct process_file *pf = get_file (fd);
-  if (pf == NULL)
+  /* Handle file read */
+  struct process_file *proc_file = get_file (fd);
+  if (proc_file == NULL)
     return -1;
   
   lock_acquire (&filesys_lock);
-  int bytes_read = file_read (pf->file, buffer, size);
+  int read_bytes = file_read (proc_file->file, buffer, size);
   lock_release (&filesys_lock);
   
-  return bytes_read;
+  return read_bytes;
 }
 
-/* Write to a file */
+/* Write data from buffer to file or stdout */
 static int
 sys_write (int fd, const void *buffer, unsigned size)
 {
-  if (fd == 1)  /* STDOUT */
+  /* Handle standard output */
+  if (fd == 1)
   {
     putbuf (buffer, size);
     return size;
   }
   
-  struct process_file *pf = get_file (fd);
-  if (pf == NULL)
+  /* Handle file write */
+  struct process_file *proc_file = get_file (fd);
+  if (proc_file == NULL)
     return -1;
   
   lock_acquire (&filesys_lock);
-  int bytes_written = file_write (pf->file, buffer, size);
+  int written_bytes = file_write (proc_file->file, buffer, size);
   lock_release (&filesys_lock);
   
-  return bytes_written;
+  return written_bytes;
 }
 
-/* Seek in a file */
+/* Change file position to specified offset */
 static void
 sys_seek (int fd, unsigned position)
 {
-  struct process_file *pf = get_file (fd);
-  if (pf == NULL)
+  struct process_file *proc_file = get_file (fd);
+  if (proc_file == NULL)
     return;
   
   lock_acquire (&filesys_lock);
-  file_seek (pf->file, position);
+  file_seek (proc_file->file, position);
   lock_release (&filesys_lock);
 }
 
-/* Tell position in a file */
+/* Get current position in file */
 static unsigned
 sys_tell (int fd)
 {
-  struct process_file *pf = get_file (fd);
-  if (pf == NULL)
+  struct process_file *proc_file = get_file (fd);
+  if (proc_file == NULL)
     return 0;
   
   lock_acquire (&filesys_lock);
-  unsigned position = file_tell (pf->file);
+  unsigned file_position = file_tell (proc_file->file);
   lock_release (&filesys_lock);
   
-  return position;
+  return file_position;
 }
 
-/* Close a file */
+/* Close file and release resources */
 static void
 sys_close (int fd)
 {
-  struct process_file *pf = get_file (fd);
-  if (pf == NULL)
+  struct process_file *proc_file = get_file (fd);
+  if (proc_file == NULL)
     return;
   
   lock_acquire (&filesys_lock);
-  file_close (pf->file);
+  file_close (proc_file->file);
   lock_release (&filesys_lock);
   
-  list_remove (&pf->elem);
-  free (pf);
+  /* Remove from list and free memory */
+  list_remove (&proc_file->elem);
+  free (proc_file);
 }
 
-/* Get file by file descriptor */
+/* Find process file structure by descriptor */
 static struct process_file *
 get_file (int fd)
 {
-  struct thread *cur = thread_current ();
-  struct list_elem *e;
+  struct thread *current_thread = thread_current ();
+  struct list_elem *list_item;
   
-  for (e = list_begin (&cur->file_name_list); e != list_end (&cur->file_name_list);
-       e = list_next (e))
+  /* Search through process file list */
+  for (list_item = list_begin (&current_thread->file_name_list); 
+       list_item != list_end (&current_thread->file_name_list);
+       list_item = list_next (list_item))
   {
-    struct process_file *pf = list_entry (e, struct process_file, elem);
-    if (pf->fd == fd)
-      return pf;
+    struct process_file *proc_file = list_entry (list_item, struct process_file, elem);
+    if (proc_file->fd == fd)
+      return proc_file;
   }
   
   return NULL;
 }
 
-/* Allocate a new file descriptor */
+/* Generate unique file descriptor */
 static int
 allocate_fd (void)
 {
-  static int next_fd = 2;  /* 0 and 1 are reserved for stdin/stdout */
-  return next_fd++;
+  static int fd_counter = 2;  /* Start after stdin(0) and stdout(1) */
+  return fd_counter++;
 }
 
 /* Public exit function for use by other modules */

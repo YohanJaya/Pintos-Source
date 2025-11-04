@@ -21,11 +21,11 @@
 #include "threads/synch.h"
 #include "threads/malloc.h"
 
-/* Structure for passing data to start_process */
+/* Data passed to new process thread */
 struct process_info
 {
   char *fn_copy;
-  struct child_process *child;
+  struct child_process *child_proc;
 };
 
 static thread_func start_process NO_RETURN;
@@ -41,17 +41,16 @@ process_execute (const char *file_name)
   char *fn_copy;
   char *exe_name;
   tid_t tid;
-  struct child_process *child;
-  struct process_info *pinfo;
+  struct child_process *child_proc;
+  struct process_info *proc_info;
 
-  /* Make a copy of FILE_NAME.
-     Otherwise there's a race between the caller and load(). */
+  /* Duplicate filename to avoid race condition */
   fn_copy = palloc_get_page (0);
   if (fn_copy == NULL)
     return TID_ERROR;
   strlcpy (fn_copy, file_name, PGSIZE);
 
-  /* Extract program name for thread name */
+  /* Parse program name from command line */
   exe_name = malloc(strlen(file_name) + 1);
   if(exe_name == NULL){
     palloc_free_page (fn_copy);
@@ -61,58 +60,58 @@ process_execute (const char *file_name)
   char *save_ptr;
   exe_name = strtok_r(exe_name, " ", &save_ptr);
 
-  /* Create child process structure */
-  child = malloc (sizeof (struct child_process));
-  if (child == NULL)
+  /* Allocate child process tracking structure */
+  child_proc = malloc (sizeof (struct child_process));
+  if (child_proc == NULL)
   {
     palloc_free_page (fn_copy);
     free (exe_name);
     return TID_ERROR;
   }
 
-  /* Create process info structure */
-  pinfo = malloc (sizeof (struct process_info));
-  if (pinfo == NULL)
+  /* Create info bundle for new thread */
+  proc_info = malloc (sizeof (struct process_info));
+  if (proc_info == NULL)
   {
     palloc_free_page (fn_copy);
     free (exe_name);
-    free (child);
+    free (child_proc);
     return TID_ERROR;
   }
   
-  pinfo->fn_copy = fn_copy;
-  pinfo->child = child;
+  proc_info->fn_copy = fn_copy;
+  proc_info->child_proc = child_proc;
 
-  /* Initialize child process structure */
-  child->pid = -1;  /* Will be set after thread creation */
-  child->exit_status = -1;
-  child->waited = false;
-  child->exited = false;
-  child->load_success = false;
-  sema_init (&child->wait_sema, 0);
-  sema_init (&child->load_sema, 0);
+  /* Initialize child process tracking fields */
+  child_proc->pid = -1;  /* Updated after thread creation */
+  child_proc->exit_status = -1;
+  child_proc->waited = false;
+  child_proc->exited = false;
+  child_proc->load_success = false;
+  sema_init (&child_proc->wait_sema, 0);
+  sema_init (&child_proc->load_sema, 0);
 
-  /* Create a new thread to execute FILE_NAME. */
-  tid = thread_create (exe_name, PRI_DEFAULT, start_process, pinfo);
+  /* Launch new thread for process execution */
+  tid = thread_create (exe_name, PRI_DEFAULT, start_process, proc_info);
   
   if (tid == TID_ERROR)
   {
     palloc_free_page (fn_copy);
-    free (child);
-    free (pinfo);
+    free (child_proc);
+    free (proc_info);
   }
   else
   {
-    child->pid = tid;
+    child_proc->pid = tid;
     
-    /* Add to current thread's child list */
-    list_push_back (&thread_current()->child_process_list, &child->elem);
+    /* Add to parent's child tracking list */
+    list_push_back (&thread_current()->child_process_list, &child_proc->elem);
     
-    /* Wait for child to finish loading */
-    sema_down (&child->load_sema);
+    /* Block until child completes loading */
+    sema_down (&child_proc->load_sema);
     
-    /* Return -1 if load failed */
-    if (!child->load_success)
+    /* Check if load was successful */
+    if (!child_proc->load_success)
     {
       tid = TID_ERROR;
     }
@@ -122,18 +121,17 @@ process_execute (const char *file_name)
   return tid;
 }
 
-/* A thread function that loads a user process and starts it
-   running. */
+/* Thread function to load and start user process */
 static void
 start_process (void *pinfo_)
 {
-  struct process_info *pinfo = pinfo_;
-  char *file_name = pinfo->fn_copy;
+  struct process_info *proc_info = pinfo_;
+  char *file_name = proc_info->fn_copy;
   struct intr_frame if_;
   bool success;
   
-  /* Set the child_process pointer in current thread */
-  thread_current ()->child_process = pinfo->child;
+  /* Link child process structure to this thread */
+  thread_current ()->child_process = proc_info->child_proc;
 
   /* Initialize interrupt frame and load executable. */
   memset (&if_, 0, sizeof if_);
@@ -142,25 +140,25 @@ start_process (void *pinfo_)
   if_.eflags = FLAG_IF | FLAG_MBS;
   success = load (file_name, &if_.eip, &if_.esp);
 
-  /* Set load status and signal parent */
-  if (pinfo->child != NULL)
+  /* Update load status and notify parent */
+  if (proc_info->child_proc != NULL)
   {
-    pinfo->child->load_success = success;
-    sema_up (&pinfo->child->load_sema);
+    proc_info->child_proc->load_success = success;
+    sema_up (&proc_info->child_proc->load_sema);
   }
 
-  /* If load failed, quit. */
+  /* Clean up and exit if load failed */
   palloc_free_page (file_name);
-  free (pinfo);
+  free (proc_info);
   
   if (!success)
   {
-    struct thread *cur = thread_current ();
-    if (cur->child_process != NULL)
+    struct thread *current_thread = thread_current ();
+    if (current_thread->child_process != NULL)
     {
-      cur->child_process->exit_status = -1;
-      cur->child_process->exited = true;
-      sema_up (&cur->child_process->wait_sema);
+      current_thread->child_process->exit_status = -1;
+      current_thread->child_process->exited = true;
+      sema_up (&current_thread->child_process->wait_sema);
     }
     thread_exit ();
   }
