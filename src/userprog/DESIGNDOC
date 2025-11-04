@@ -1,0 +1,423 @@
+		     +-------------------------+
+		     |         CS 2043         |
+		     | PROJECT 2: USER PROGRAMS|
+		     |     DESIGN DOCUMENT     |
+		     +-------------------------+
+
+---- GROUP ----
+
+>> Fill in the names and email addresses of your group members.
+
+FirstName LastName <email@domain.example>
+
+---- PRELIMINARIES ----
+
+>> If you have any preliminary comments on your submission, notes for the
+>> TAs, or extra credit, please give them here.
+
+>> Please cite any offline or online sources you consulted while
+>> preparing your submission, other than the Pintos documentation, course
+>> text, lecture notes, and course staff.
+
+			   ARGUMENT PASSING
+			   ================
+
+---- DATA STRUCTURES ----
+
+>> A1: Copy here the declaration of each new or changed `struct' or
+>> `struct' member, global or static variable, `typedef', or
+>> enumeration.  Identify the purpose of each in 25 words or less.
+
+No new structures were added for argument passing. The implementation
+uses the existing stack setup in setup_stack() function in process.c.
+
+---- ALGORITHMS ----
+
+>> A2: Briefly describe how you implemented argument parsing.  How do
+>> you arrange for the elements of argv[] to be in the right order?
+>> How do you avoid overflowing the stack page?
+
+Argument parsing is implemented in setup_stack() function:
+1. The command line is tokenized using strtok_r() with space delimiter
+2. Arguments are counted and stored in an array
+3. Arguments are pushed onto stack in reverse order (right to left)
+4. Word alignment is added to align stack pointer to 4-byte boundary
+5. Null pointer sentinel is pushed for argv[argc]
+6. Pointers to each argument string are pushed in reverse order
+7. Pointer to argv (address of argv[0]) is pushed
+8. argc is pushed
+9. Fake return address (0) is pushed
+
+Stack overflow is prevented by checking that total argument size doesn't
+exceed PGSIZE (4096 bytes) before pushing arguments.
+
+---- RATIONALE ----
+
+>> A3: Why does Pintos implement strtok_r() but not strtok()?
+
+strtok_r() is reentrant and thread-safe because it uses a caller-provided
+save pointer instead of internal static state. In a multithreaded kernel
+environment like Pintos, multiple threads might parse strings concurrently.
+Using strtok() would cause race conditions as threads would interfere with
+each other's parsing state.
+
+>> A4: In Pintos, the kernel separates commands into a executable name
+>> and arguments.  In Unix-like systems, the shell does this
+>> separation.  Identify at least two advantages of the Unix approach.
+
+1. Security: Shell performs validation before kernel execution, preventing
+   malformed commands from reaching kernel space and reducing attack surface.
+
+2. Flexibility: Users can use shell features (wildcards, pipes, redirects)
+   without kernel modifications. Shell can expand and preprocess arguments
+   independently.
+
+			     SYSTEM CALLS
+			     ============
+
+---- DATA STRUCTURES ----
+
+>> B1: Copy here the declaration of each new or changed `struct' or
+>> `struct' member, global or static variable, `typedef', or
+>> enumeration.  Identify the purpose of each in 25 words or less.
+
+In thread.h (struct thread):
+    struct list file_name_list;        /* List of open files for this process */
+    int fd;                            /* File descriptor counter */
+    struct list lock_list;             /* List of locks held by thread */
+    struct list child_process_list;    /* List of child processes */
+    tid_t parent;                      /* Parent thread ID */
+    struct child_process* child_process; /* Pointer to child process info */
+    struct file* executable;           /* Executable file (for deny-write) */
+
+In process.h:
+struct child_process
+{
+  tid_t pid;                    /* Process ID */
+  int exit_status;              /* Exit status code */
+  bool waited;                  /* Whether parent has waited on child */
+  bool exited;                  /* Whether child has exited */
+  bool load_success;            /* Whether load was successful */
+  struct semaphore wait_sema;   /* Semaphore for wait synchronization */
+  struct semaphore load_sema;   /* Semaphore for load synchronization */
+  struct list_elem elem;        /* List element for child list */
+};
+
+struct process_file
+{
+  struct file *file;            /* Pointer to file structure */
+  int fd;                       /* File descriptor number */
+  struct list_elem elem;        /* List element for file list */
+};
+
+In syscall.c:
+static struct lock filesys_lock;  /* Lock for filesystem synchronization */
+
+>> B2: Describe how file descriptors are associated with open files.
+>> Are file descriptors unique within the entire OS or just within a
+>> single process?
+
+File descriptors are unique per process, not system-wide. Each process
+maintains its own file_name_list containing process_file structures.
+Each process_file links a file descriptor (integer) with a file pointer.
+
+When a file is opened:
+1. allocate_fd() generates next available FD (starting from 2)
+2. A process_file structure is created linking the FD to file pointer
+3. This structure is added to current thread's file_name_list
+
+Different processes can have the same FD numbers referring to different
+files, similar to Unix/Linux behavior.
+
+---- ALGORITHMS ----
+
+>> B3: Describe your code for reading and writing user data from the
+>> kernel.
+
+Reading/writing user data involves three validation steps:
+
+1. Pointer Validation (check_valid_ptr):
+   - Verify pointer is not NULL
+   - Check pointer is in user space (below PHYS_BASE)
+   - Verify page is mapped in process page directory
+
+2. Buffer Validation (check_valid_buf):
+   - Skip validation if size is 0
+   - Validate start address
+   - Calculate end address (start + size - 1)
+   - Check for wraparound and kernel space overflow
+   - Validate both start and end addresses
+
+3. String Validation (check_valid_str):
+   - Validate each character address until null terminator
+   - Check page mapping for each character
+
+For integer parameters, all 4 bytes are validated before dereferencing
+to prevent partial reads crossing page boundaries.
+
+>> B4: Suppose a system call causes a full page (4,096 bytes) of data
+>> to be copied from user space into the kernel.  What is the least
+>> and the greatest possible number of inspections of the page table
+>> (e.g. calls to pagedir_get_page()) that might result?  What about
+>> for a system call that only copies 2 bytes of data?  Is there room
+>> for improvement in these numbers, and how much?
+
+For 4,096 bytes:
+- Least: 2 inspections (first and last byte if both in same mapped page)
+- Greatest: 2 inspections (check_valid_buf validates start and end)
+
+For 2 bytes:
+- Least: 2 inspections (start and end addresses)
+- Greatest: 2 inspections
+
+Current implementation always checks exactly 2 addresses for buffers.
+
+Improvement potential: Could check every page boundary within the range
+instead of just endpoints. This would be more thorough but slower. Current
+approach is efficient for common cases where buffers don't span unmapped
+regions in the middle.
+
+>> B5: Briefly describe your implementation of the "wait" system call
+>> and how it interacts with process termination.
+
+wait implementation (in process.c - process_wait):
+
+1. Search child_process_list for matching child PID
+2. If not found or already waited, return -1
+3. Mark child as waited to prevent multiple waits
+4. If child hasn't exited yet, block on child's wait_sema
+5. When child exits, it signals wait_sema before thread_exit()
+6. Parent wakes up, retrieves exit_status from child_process struct
+7. Remove child from list and free child_process structure
+8. Return exit status
+
+Process termination (sys_exit):
+1. Print exit message with process name and status
+2. Set exit_status in child_process structure
+3. Set exited flag to true
+4. Signal wait_sema to wake waiting parent
+5. Call thread_exit() for cleanup
+
+>> B6: Any access to user program memory at a user-specified address
+>> can fail due to a bad pointer value.  Such accesses must cause the
+>> process to be terminated.  System calls are fraught with such
+>> accesses, e.g. a "write" system call requires reading the system
+>> call number from the user stack, then each of the call's three
+>> arguments, then an arbitrary amount of user memory, and any of
+>> these can fail at any point.  This poses a design and
+>> error-handling problem: how do you best avoid obscuring the primary
+>> function of code in a morass of error-handling?  Furthermore, when
+>> an error is detected, how do you ensure that all temporarily
+>> allocated resources (locks, buffers, etc.) are freed?  In a few
+>> paragraphs, describe the strategy or strategies you adopted for
+>> managing these issues.  Give an example.
+
+Strategy for error handling:
+
+1. Validation Before Access: All user pointers are validated through
+   check_valid_ptr(), check_valid_buf(), or check_valid_str() BEFORE
+   dereferencing. These functions call sys_exit(-1) on invalid access.
+
+2. Early Validation: In syscall_handler, all parameters are validated
+   at the beginning of each case statement before any kernel operations.
+   This prevents partial execution with invalid parameters.
+
+3. Resource Cleanup via thread_exit(): sys_exit() calls thread_exit()
+   which handles cleanup:
+   - Closes all open files in file_name_list
+   - Releases all held locks
+   - Frees allocated memory
+   - Signals parent's wait semaphore
+
+4. No Rollback Needed: By validating before acting, we avoid situations
+   requiring rollback of partial operations.
+
+Example - sys_write():
+```
+case SYS_WRITE:
+  /* Validate all parameters first */
+  check_valid_ptr (stack_ptr + 1);        // fd parameter
+  check_valid_ptr ((char *)(stack_ptr + 1) + 3);
+  check_valid_ptr (stack_ptr + 2);        // buffer parameter
+  check_valid_ptr ((char *)(stack_ptr + 2) + 3);
+  check_valid_ptr (stack_ptr + 3);        // size parameter
+  check_valid_ptr ((char *)(stack_ptr + 3) + 3);
+  check_valid_buf ((void *) *(stack_ptr + 2), *(stack_ptr + 3));
+  /* Only after all validation succeeds: */
+  f->eax = sys_write (...);
+```
+
+If any validation fails, sys_exit(-1) is called immediately, triggering
+thread_exit() cleanup without executing sys_write().
+
+---- SYNCHRONIZATION ----
+
+>> B7: The "exec" system call returns -1 if loading the new executable
+>> fails, so it cannot return before the new executable has completed
+>> loading.  How does your code ensure this?  How is the load
+>> success/failure status passed back to the thread that calls "exec"?
+
+Synchronization mechanism:
+
+1. Parent creates child_process structure with load_sema initialized to 0
+2. Parent calls thread_create() which starts child thread
+3. Parent blocks on sema_down(&child->load_sema)
+4. Child thread runs start_process():
+   - Calls load() to load executable
+   - Sets child->load_success = success
+   - Calls sema_up(&child->load_sema) to wake parent
+5. Parent wakes from sema_down and checks child->load_success
+6. If load failed, parent returns TID_ERROR
+
+This ensures parent doesn't return from exec until child completes loading,
+and load status is communicated through shared child_process structure.
+
+>> B8: Consider parent process P with child process C.  How do you
+>> ensure proper synchronization and avoid race conditions when P
+>> calls wait(C) before C exits?  After C exits?  How do you ensure
+>> that all resources are freed in each case?  How about when P
+>> terminates without waiting, before C exits?  After C exits?  Are
+>> there any special cases?
+
+Case 1: P calls wait(C) before C exits
+- P checks C hasn't exited yet (exited == false)
+- P blocks on sema_down(&C->wait_sema)
+- C eventually exits, sets exited=true, signals wait_sema
+- P wakes, reads exit_status, removes C from list, frees C structure
+- Resources freed: C's thread resources by kernel, C structure by P
+
+Case 2: P calls wait(C) after C exits
+- P sees exited==true in child_process structure
+- P doesn't block, directly reads exit_status
+- P removes C from list and frees C structure
+- C's child_process persists until P waits or exits
+
+Case 3: P terminates before C exits (without waiting)
+- P's thread_exit() iterates child_process_list
+- Sets each child's child_process pointer to NULL
+- Frees all child_process structures
+- When C exits, checks child_process != NULL before accessing it
+- C cleans up own resources normally
+
+Case 4: P terminates after C exits (without waiting)
+- Similar to Case 3, but child_process already has exit info
+- P's thread_exit() frees all remaining child_process structures
+
+Special case: Prevent double-wait
+- waited flag prevents P from waiting twice on same child
+- Returns -1 if already waited
+
+---- RATIONALE ----
+
+>> B9: Why did you choose to implement access to user memory from the
+>> kernel in the way that you did?
+
+We chose the validation approach (checking pointer validity before access)
+rather than the page-fault handling approach because:
+
+1. Simplicity: Explicit validation is easier to understand and debug than
+   page fault exception handling.
+
+2. Predictability: Validation happens at deterministic points, making
+   code flow clearer.
+
+3. Granular control: Can validate different types (pointers, buffers,
+   strings) with specific validation functions.
+
+4. Early detection: Catches errors before any kernel operations execute,
+   avoiding need for rollback.
+
+5. Performance: For valid accesses (common case), validation overhead is
+   minimal compared to page fault handler complexity.
+
+The tradeoff is slightly more code, but improved maintainability.
+
+>> B10: What advantages or disadvantages can you see to your design
+>> for file descriptors?
+
+Advantages:
+1. Process isolation: Each process has independent FD namespace
+2. Simple management: List-based storage is straightforward
+3. Sequential allocation: FDs grow predictably starting from 2
+4. Easy cleanup: List structure allows iterating all FDs on exit
+
+Disadvantages:
+1. Linear search: get_file() searches list O(n) for each operation
+2. No FD reuse: Closed FD numbers aren't recycled (could run out)
+3. No limit enforcement: Doesn't prevent process from opening too many files
+4. Memory overhead: Each open file requires process_file structure
+
+Improvements could include:
+- Hash table for O(1) FD lookup
+- Bitmap for FD allocation/reuse
+- Maximum open files limit per process
+
+>> B11: The default tid_t to pid_t mapping is the identity mapping.
+>> If you changed it, what advantages are there to your approach?
+
+We maintained the identity mapping (tid_t == pid_t) because:
+
+1. Simplicity: No additional mapping structure needed
+2. Compatibility: Pintos tests expect this behavior
+3. Efficiency: Direct mapping has zero overhead
+
+In production OS, separate PID namespace allows:
+- PID reuse without thread ID conflicts
+- Multiple threads per process (same PID, different TIDs)
+- Security through PID randomization
+
+For Pintos' single-threaded processes, identity mapping is appropriate.
+
+			   SURVEY QUESTIONS
+			   ================
+
+Answering these questions is optional, but it will help us improve the
+course in future quarters.  Feel free to tell us anything you
+want--these questions are just to spur your thoughts.  You may also
+choose to respond anonymously in the course evaluations at the end of
+the quarter.
+
+>> In your opinion, was this assignment, or any one of the three problems
+>> in it, too easy or too hard?  Did it take too long or too little time?
+
+The assignment was challenging but manageable. Argument passing was
+straightforward once the stack layout was understood. System calls
+required careful attention to validation and synchronization. Process
+management (wait/exec) was the most complex due to race conditions.
+
+Time spent was appropriate for learning OS concepts thoroughly.
+
+>> Did you find that working on a particular part of the assignment gave
+>> you greater insight into some aspect of OS design?
+
+Working on memory validation gave deep insight into user/kernel separation
+and security boundaries. The wait/exec synchronization illustrated how
+OS manages process relationships. File descriptor implementation showed
+how abstractions map to kernel resources.
+
+>> Is there some particular fact or hint we should give students in
+>> future quarters to help them solve the problems?  Conversely, did you
+>> find any of our guidance to be misleading?
+
+Hints that would help:
+1. Emphasize validating ALL 4 bytes of integers, not just first byte
+2. Explain that size=0 buffers are valid and need special handling
+3. Clarify when to use process_execute vs process_wait semantics
+4. Provide examples of stack layout with multiple arguments
+
+The documentation was generally clear and helpful.
+
+>> Do you have any suggestions for the TAs to more effectively assist
+>> students in future semesters or the remaining projects?
+
+Suggestions:
+1. Provide debug output examples showing successful test execution
+2. Office hours focused on specific test categories (memory, sync, etc.)
+3. Sample code snippets showing validation patterns
+4. Checklist of common mistakes for each test failure
+
+>> Any other comments?
+
+The project successfully teaches fundamental OS concepts. The test suite
+is comprehensive and helps identify edge cases. Debugging Pintos can be
+challenging but teaches valuable kernel debugging skills.
